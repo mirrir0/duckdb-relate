@@ -23,11 +23,4 @@ namespace duckdb {
 //! error: it would look like it worked.
 Value RelateValue(relate_value value);
 
-//! Unify two types observed in the same column or the same Cypher map. Returns
-//! false when they cannot be reconciled, leaving `result` untouched.
-bool RelateTryUnify(const LogicalType &left, const LogicalType &right, LogicalType &result);
-
-//! As above, but a refusal is an exception naming both types.
-LogicalType RelateUnify(const LogicalType &left, const LogicalType &right);
-
 } // namespace duckdb

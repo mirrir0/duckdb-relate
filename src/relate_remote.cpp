@@ -22,22 +22,34 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
-#include "relate_types.hpp"
+#ifdef RELATE_REMOTE_ONLY
+#include "duckdb/common/http_util.hpp"
+#include "duckdb/main/database.hpp"
+#endif
 
-#include "httplib.hpp"
+#include "relate_settle.hpp"
+
 #include "yyjson.hpp"
+
+#ifndef RELATE_REMOTE_ONLY
+// A native build opens a socket, so it owns the transport. The wasm build has
+// no sockets at all — see RelatePost below.
+#include "httplib.hpp"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
 
 namespace duckdb {
 
+#ifndef RELATE_REMOTE_ONLY
 // The header picks its namespace from the TLS switch, so the two builds cannot
 // be confused: a plaintext build never sees `duckdb_httplib_openssl` symbols.
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 namespace http = duckdb_httplib_openssl;
 #else
 namespace http = duckdb_httplib;
+#endif
 #endif
 
 using namespace duckdb_yyjson; // NOLINT
@@ -298,10 +310,35 @@ struct RemoteResponse {
 };
 
 static RemoteResponse RelatePost(ClientContext &context, const string &url, const string &body, const string &token) {
+	// The graph's URL is the address; `/query` is the endpoint. Both transports
+	// need that split — one posts a path to a client bound to the host, the other
+	// posts a whole URL — so it happens before the branch, not inside one of them.
 	string base;
 	string path;
 	SplitUrl(url, base, path);
 
+#ifdef RELATE_REMOTE_ONLY
+	// The wasm build has no socket: DuckDB's HTTP client here is the host's
+	// `fetch`, reached through an import that suspends the wasm stack. The
+	// request below is the same one the native build makes; only the layer under
+	// `HTTPUtil` differs. Suspending only works from a JSPI entry point, which is
+	// why the host runs a statement that can reach a peer through the async one.
+	auto &db = DatabaseInstance::GetDatabase(context);
+	auto &http_util = HTTPUtil::Get(db);
+	auto params = http_util.InitializeParameters(context, url);
+	params->timeout = static_cast<uint64_t>(RelateTimeout(context));
+
+	HTTPHeaders headers(db);
+	headers.Insert("accept", "application/json");
+	headers.Insert("authorization", "Bearer " + token);
+
+	PostRequestInfo request(base + path, headers, *params, const_data_ptr_cast(body.data()), body.size());
+	auto response = http_util.Request(request);
+	RemoteResponse result;
+	result.status = static_cast<int>(response->status);
+	result.body = response->body;
+	return result;
+#else
 	const auto timeout = RelateTimeout(context);
 	const auto connect = timeout < 10 ? timeout : 10;
 
@@ -326,6 +363,7 @@ static RemoteResponse RelatePost(ClientContext &context, const string &url, cons
 	result.status = response->status;
 	result.body = response->body;
 	return result;
+#endif
 }
 
 //===--------------------------------------------------------------------===//
@@ -619,9 +657,11 @@ shared_ptr<RelateResultData> RelateRemoteQuery(ClientContext &context, const str
 	result->statement = statement;
 	result->remote = true;
 
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-	// A build without TLS can still talk to a server on this machine, and saying
-	// which build this is beats a connection that fails for no visible reason.
+#if !defined(CPPHTTPLIB_OPENSSL_SUPPORT) && !defined(RELATE_REMOTE_ONLY)
+	// A native build without TLS can still talk to a server on this machine, and
+	// saying which build this is beats a connection that fails for no visible
+	// reason. The wasm build is never in this position: its transport is the
+	// host's `fetch`, and TLS there belongs to the platform.
 	if (StartsWith(url, "https://")) {
 		throw BinderException("cypher: this build has no TLS — it was compiled without OpenSSL, so it cannot reach %s. "
 		                      "Rebuild with OpenSSL available, or point it at an http:// host.",

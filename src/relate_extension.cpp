@@ -16,9 +16,12 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-#include "relate_ffi.hpp"
 #include "relate_remote.hpp"
 #include "relate_scan.hpp"
+
+#ifndef RELATE_REMOTE_ONLY
+#include "relate_ffi.hpp"
+#endif
 
 namespace duckdb {
 
@@ -51,8 +54,14 @@ static void RegisterCypher(ExtensionLoader &loader, const char *name) {
 //===--------------------------------------------------------------------===//
 
 static void RelateVersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+#ifdef RELATE_REMOTE_ONLY
+	// No C ABI is linked in this build, so there is no ABI version to report —
+	// saying which build this is beats printing a zero.
+	auto text = string("duckdb-relate ") + RELATE_EXTENSION_VERSION + " (remote only)";
+#else
 	auto text = string("duckdb-relate ") + RELATE_EXTENSION_VERSION + " (relate abi " +
 	            std::to_string(relate_abi_version()) + ")";
+#endif
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, text);
 }
@@ -62,7 +71,11 @@ static void RelateVersionFunction(DataChunk &args, ExpressionState &state, Vecto
 //===--------------------------------------------------------------------===//
 
 void RelateExtension::Load(ExtensionLoader &loader) {
+#ifdef RELATE_REMOTE_ONLY
+	loader.SetDescription("Cypher over a Relate graph, over HTTP");
+#else
 	loader.SetDescription("Cypher over a Relate store, on disk or over HTTP");
+#endif
 
 	// The credential a remote statement travels with, and the two settings that
 	// stand in for one when a session means exactly one graph.

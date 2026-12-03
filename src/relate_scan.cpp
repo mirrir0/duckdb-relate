@@ -14,11 +14,18 @@
 #include "duckdb/common/vector_size.hpp"
 #include "duckdb/main/client_context.hpp"
 
-#include "relate_cache.hpp"
-#include "relate_ffi.hpp"
 #include "relate_remote.hpp"
 #include "relate_result.hpp"
+#include "relate_settle.hpp"
+
+#ifndef RELATE_REMOTE_ONLY
+// Opening a store needs Relate's C ABI. A build without it — the wasm module a
+// durelate host links — reaches graphs over HTTP and nothing else, so none of
+// this exists there.
+#include "relate_cache.hpp"
+#include "relate_ffi.hpp"
 #include "relate_types.hpp"
+#endif
 
 namespace duckdb {
 
@@ -76,6 +83,7 @@ static bool ParseReadWrite(const string &mode) {
 	throw BinderException("cypher: the mode must be 'read_only' or 'read_write', not '%s'", mode);
 }
 
+#ifndef RELATE_REMOTE_ONLY
 //! Run the statement against a store this process opens, through Relate's C ABI.
 static shared_ptr<RelateResultData> RelateLocalQuery(ClientContext &context, const string &path,
                                                      const string &statement, bool read_write) {
@@ -175,6 +183,8 @@ static shared_ptr<RelateResultData> RelateLocalQuery(ClientContext &context, con
 	return result;
 }
 
+#endif
+
 unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInput &input,
                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
 	if (input.inputs.size() != 2 && input.inputs.size() != 3) {
@@ -189,8 +199,18 @@ unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInp
 
 	// A path is a store here or a graph over the wire. Both transports fill the
 	// same result, so everything below this line is the same code.
-	auto result = RelateIsRemote(path) ? RelateRemoteQuery(context, path, statement, read_write)
-	                                   : RelateLocalQuery(context, path, statement, read_write);
+	shared_ptr<RelateResultData> result;
+	if (RelateIsRemote(path)) {
+		result = RelateRemoteQuery(context, path, statement, read_write);
+	} else {
+#ifdef RELATE_REMOTE_ONLY
+		throw BinderException("cypher: this build has no Relate store support — it reaches a graph over HTTP. "
+		                      "Pass a graph URL, not %s",
+		                      path);
+#else
+		result = RelateLocalQuery(context, path, statement, read_write);
+#endif
+	}
 
 	for (idx_t col = 0; col < result->names.size(); col++) {
 		return_types.push_back(result->types[col]);
