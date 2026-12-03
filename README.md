@@ -158,6 +158,18 @@ built), so open stores live in DuckDB's `ObjectCache`, keyed by path and scoped
 to the database instance. The entry records the mode it was opened in, because
 the mode is the file's lock.
 
+## Examples
+
+`examples/` runs the whole idea end to end: a SQLite database and a Relate graph,
+joined in one DuckDB statement, with the result written back into both.
+
+```bash
+pip install -r examples/requirements.txt
+python examples/run.py
+```
+
+See [`examples/README.md`](examples/README.md).
+
 ## Layout
 
 | Path | What it is |

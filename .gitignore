@@ -12,3 +12,4 @@ test/python/__pycache__/
 *.pyc
 docs/html/
 node_modules/
+examples/data/
