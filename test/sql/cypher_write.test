@@ -1,0 +1,108 @@
+# name: test/sql/cypher_write.test
+# description: cypher(path, statement, 'read_write') — a statement that changes
+#              the store, and the read that sees it afterwards.
+# group: [sql]
+
+require relate
+
+# ---- a write to a path that does not exist creates the store ----
+query I
+SELECT stats LIKE '%"nodes_created":1%'
+FROM cypher('{TEST_DIR}/write.rl', 'CREATE (n:Person {name: "Ada", age: 36})', 'read_write');
+----
+1
+
+# ---- and the properties are counted ----
+query I
+SELECT stats LIKE '%"properties_set":2%'
+FROM cypher('{TEST_DIR}/write.rl', 'CREATE (n:Person {name: "Grace", age: 45})', 'read_write');
+----
+1
+
+# ---- the store is on disk, and a read-only open sees it ----
+query IT
+SELECT * FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name');
+----
+Ada	36
+Grace	45
+
+# ---- a write can return rows like any statement ----
+query T
+SELECT * FROM cypher('{TEST_DIR}/write.rl', 'CREATE (n:Person {name: "Alan"}) RETURN n.name AS created', 'read_write');
+----
+Alan
+
+# ---- relationships ----
+query I
+SELECT stats LIKE '%"relationships_created":1%'
+FROM cypher('{TEST_DIR}/write.rl',
+            'MATCH (a:Person {name: "Ada"}), (b:Person {name: "Grace"}) CREATE (a)-[:FOLLOWS {since: 2019}]->(b)',
+            'read_write');
+----
+1
+
+query ITI
+SELECT * FROM cypher('{TEST_DIR}/write.rl', 'MATCH (a:Person)-[r:FOLLOWS]->(b:Person) RETURN a.name AS a, b.name AS b, r.since AS since');
+----
+Ada	Grace	2019
+
+# ---- an update, and a delete ----
+query I
+SELECT stats LIKE '%"properties_set":1%'
+FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person {name: "Ada"}) SET p.age = 37', 'read_write');
+----
+1
+
+query I
+SELECT age FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person {name: "Ada"}) RETURN p.age AS age');
+----
+37
+
+query I
+SELECT stats LIKE '%"nodes_deleted":1%'
+FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person {name: "Alan"}) DELETE p', 'read_write');
+----
+1
+
+query I
+SELECT count(*) FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person) RETURN p.name AS name');
+----
+2
+
+# ---- a read statement is fine in read_write mode ----
+query I
+SELECT count(*) FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person) RETURN p.name AS name', 'read_write');
+----
+2
+
+# ---- the mode is a decision, so an unknown one is an error ----
+statement error
+SELECT * FROM cypher('{TEST_DIR}/write.rl', 'RETURN 1', 'rw');
+----
+
+# ---- and writing without it is refused ----
+statement error
+SELECT * FROM cypher('{TEST_DIR}/write.rl', 'CREATE (n:Person {name: "Edsger"})');
+----
+
+# ---- switching modes in one session works: the lock changes hands ----
+query I
+SELECT count(*) FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person) RETURN p.name AS name');
+----
+2
+
+query I
+SELECT stats LIKE '%"nodes_created":1%'
+FROM cypher('{TEST_DIR}/write.rl', 'CREATE (n:Person {name: "Edsger"})', 'read_write');
+----
+1
+
+query I
+SELECT count(*) FROM cypher('{TEST_DIR}/write.rl', 'MATCH (p:Person) RETURN p.name AS name');
+----
+3
+
+# ---- a write on a store opened read-only is refused by the store itself ----
+statement error
+SELECT * FROM cypher('{TEST_DIR}/write.rl', 'CREATE (n:Person {name: "Barbara"})', 'read_only');
+----

@@ -26,6 +26,10 @@ namespace duckdb {
 class ClientContext;
 
 //! An open Relate store, held by the ObjectCache.
+//!
+//! One handle per path, ever: Relate takes a shared lock for a read-only open
+//! and an exclusive one for a writable open, so two handles on the same file
+//! cannot coexist. A request for the other mode therefore replaces the entry.
 class RelateDatabaseEntry : public ObjectCacheEntry {
 public:
 	static string ObjectType() {
@@ -40,14 +44,21 @@ public:
 		return optional_idx();
 	}
 
-	explicit RelateDatabaseEntry(unique_ptr<RelateDatabase> database_p) : database(std::move(database_p)) {
+	RelateDatabaseEntry(unique_ptr<RelateDatabase> database_p, bool read_write_p)
+	    : database(std::move(database_p)), read_write(read_write_p) {
 	}
 
 	unique_ptr<RelateDatabase> database;
+	//! Which mode this handle was opened in — the lock it holds.
+	bool read_write = false;
 };
 
-//! The store for `path`, opened read-only on first use and reused afterwards.
-//! Never creates a missing file: a mistyped path is an error, not an empty graph.
-shared_ptr<RelateDatabaseEntry> RelateGetDatabase(ClientContext &context, const string &path);
+//! The store for `path`, opened on first use and reused afterwards.
+//!
+//! A read-only open never creates a missing file: a mistyped path is an error,
+//! not an empty graph. A writable open does create one — the same trade a
+//! `CREATE` statement makes everywhere else — and is the caller's explicit
+//! choice, never a default.
+shared_ptr<RelateDatabaseEntry> RelateGetDatabase(ClientContext &context, const string &path, bool read_write);
 
 } // namespace duckdb

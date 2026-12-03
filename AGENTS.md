@@ -40,10 +40,22 @@ done — do not report it as working.
   so explicitly. This codebase keeps that true by construction: a connection is
   opened and closed inside bind. If you ever move a connection into a
   `GlobalTableFunctionState`, you have broken it.
-- **Read-only means read-only.** `relate_database_open` is open-or-create; a
-  typo'd path would silently create an empty graph. The scan uses
-  `relate_database_open_read_only`, and the bind refuses a statement whose
-  `relate_result_query_type` is not `r`. Keep both.
+- **Read-only is the default, and it means read-only.** `relate_database_open`
+  is open-or-create; a typo'd path would silently create an empty graph. Without
+  a third argument the scan uses `relate_database_open_read_only`, and the bind
+  refuses a statement whose `relate_result_query_type` is not `r`. Writing is a
+  word the caller has to say.
+- **One handle per store, ever.** Relate takes a shared lock for a read-only
+  open and an exclusive one for a writable open, so two handles on the same file
+  cannot coexist. The cache entry records its mode and is replaced on a flip —
+  and the old handle must be closed *before* the new open asks for the lock, or
+  the open fails on our own handle.
+- **A writable statement checkpoints before it returns.** A `.rl` bundle has no
+  background checkpoint thread. Skipping `relate_checkpoint` makes the statement
+  report success for a write that is still only in this process.
+- **No columns is not no answer.** A statement without `RETURN` produces zero
+  columns, which is not a table. It answers with one `stats` column holding
+  Relate's mutation counters; keep that, rather than inventing a fake row count.
 - **The result is materialized; do not pretend it streams.** Relate hands back a
   complete result. Buffering it into `Value`s at bind is a copy, not a policy —
   if you ever need real streaming, that is an upstream ABI change, not a loop.

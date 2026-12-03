@@ -28,10 +28,20 @@ static constexpr const char *RELATE_EXTENSION_VERSION = "0.1.0";
 //===--------------------------------------------------------------------===//
 
 static void RegisterCypher(ExtensionLoader &loader, const char *name) {
-	TableFunction function({LogicalType::VARCHAR, LogicalType::VARCHAR}, RelateScan, RelateBind, RelateInitGlobal);
-	function.to_string = RelateScanToString;
 	TableFunctionSet set(name);
-	set.AddFunction(std::move(function));
+
+	// cypher(path, statement) — read-only, and the only mode anyone gets by
+	// accident.
+	TableFunction read_only({LogicalType::VARCHAR, LogicalType::VARCHAR}, RelateScan, RelateBind, RelateInitGlobal);
+	read_only.to_string = RelateScanToString;
+	set.AddFunction(std::move(read_only));
+
+	// cypher(path, statement, mode) — mode is 'read_only' or 'read_write'.
+	TableFunction with_mode({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, RelateScan, RelateBind,
+	                        RelateInitGlobal);
+	with_mode.to_string = RelateScanToString;
+	set.AddFunction(std::move(with_mode));
+
 	loader.RegisterFunction(std::move(set));
 }
 

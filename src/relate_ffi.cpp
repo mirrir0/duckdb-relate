@@ -198,6 +198,13 @@ unique_ptr<RelateDatabase> RelateDatabase::OpenReadOnly(const string &uri) {
 	return OpenInternal(uri, true);
 }
 
+void RelateDatabase::Checkpoint() {
+	RelateOwnedString error;
+	if (relate_checkpoint(db, error.Out()) != RELATE_OK) {
+		RelateThrowIO("cannot checkpoint the store", error.Text());
+	}
+}
+
 RelateConnection::RelateConnection(relate_database db, const char *name) {
 	RelateOwnedString error;
 	auto status = relate_connect_namespace(db, name, &conn, error.Out());

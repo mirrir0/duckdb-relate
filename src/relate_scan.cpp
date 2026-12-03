@@ -73,24 +73,39 @@ static string GetConstantArgument(TableFunctionBindInput &input, idx_t index, co
 	return value.GetValue<string>();
 }
 
+//! The optional third argument. Two spellings, no synonyms: a mode is a
+//! decision about the file's lock, and guessing at it is how someone's store
+//! gets opened for writing by accident.
+static bool ParseReadWrite(const string &mode) {
+	if (mode == "read_only") {
+		return false;
+	}
+	if (mode == "read_write") {
+		return true;
+	}
+	throw BinderException("cypher: the mode must be 'read_only' or 'read_write', not '%s'", mode);
+}
+
 unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInput &input,
                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
-	if (input.inputs.size() != 2) {
-		throw BinderException("cypher expects two arguments: cypher(path, statement)");
+	if (input.inputs.size() != 2 && input.inputs.size() != 3) {
+		throw BinderException("cypher expects cypher(path, statement) or cypher(path, statement, mode)");
 	}
 	auto path = GetConstantArgument(input, 0, "path");
 	auto statement = GetConstantArgument(input, 1, "statement");
 	if (statement.empty()) {
 		throw BinderException("cypher: the statement must not be empty");
 	}
+	const bool read_write = input.inputs.size() == 3 ? ParseReadWrite(GetConstantArgument(input, 2, "mode")) : false;
 
 	auto result = make_shared_ptr<RelateResultData>();
 	result->path = path;
 	result->statement = statement;
 
-	// Read-only: `relate_database_open` would create a missing store, and a
-	// mistyped path must never look like an empty graph.
-	auto database = RelateGetDatabase(context, path);
+	// Read-only is the default: `relate_database_open` creates a missing store,
+	// so opening for writing on a mistyped path would look like an empty graph.
+	// Writing is something the caller says out loud.
+	auto database = RelateGetDatabase(context, path, read_write);
 	RelateConnection connection(database->database->Get());
 
 	RelateOwnedString error;
@@ -107,13 +122,21 @@ unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInp
 	}
 
 	result->query_type = query_result.QueryType();
-	if (result->query_type != "r") {
+	if (!read_write && result->query_type != "r") {
+		// The store's own read-only lock normally refuses this first; the check
+		// is here so the message names the fix rather than the engine's internals.
 		throw BinderException(
-		    "cypher: only read statements are supported, this one is '%s' — "
-		    "duckdb-relate opens the store read-only",
+		    "cypher: '%s' is not a read statement, and this store was opened read-only — "
+		    "pass 'read_write' as the third argument to allow it",
 		    result->query_type.empty() ? "?" : result->query_type.c_str());
 	}
 	result->elapsed_ms = query_result.ElapsedMs();
+
+	if (read_write && result->query_type != "r") {
+		// A bundle has no background checkpoint thread: until the log is folded
+		// into the store, the write exists only in this process.
+		database->database->Checkpoint();
+	}
 
 	const auto column_count = query_result.ColumnCount();
 	if (column_count < 0) {
@@ -122,6 +145,20 @@ unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInp
 	const auto row_count = query_result.RowCount();
 	if (row_count < 0) {
 		RelateThrow("result reported no row count", query_result.ErrorText());
+	}
+
+	if (column_count == 0) {
+		// A statement with no RETURN — a CREATE, a constraint, a SET — has no
+		// columns to report, and a table with no columns is not a thing. Answer
+		// with what the statement did instead: Relate's mutation counters.
+		result->names.emplace_back("stats");
+		result->types.emplace_back(LogicalType::VARCHAR);
+		vector<Value> counters;
+		counters.emplace_back(Value(query_result.Stats()));
+		result->rows.emplace_back(std::move(counters));
+		return_types.push_back(result->types[0]);
+		names.emplace_back(Identifier(result->names[0]));
+		return make_uniq<RelateScanBindData>(std::move(result));
 	}
 
 	result->names.reserve(static_cast<size_t>(column_count));

@@ -11,18 +11,22 @@
 
 namespace duckdb {
 
-shared_ptr<RelateDatabaseEntry> RelateGetDatabase(ClientContext &context, const string &path) {
+shared_ptr<RelateDatabaseEntry> RelateGetDatabase(ClientContext &context, const string &path, bool read_write) {
 	auto &cache = ObjectCache::GetObjectCache(context);
 	auto existing = cache.GetWithTypePrefix<RelateDatabaseEntry>(path);
-	if (existing) {
+	if (existing && existing->read_write == read_write) {
 		return existing;
 	}
-	// GetOrCreate holds the cache lock across the open, so two threads binding
-	// the same path concurrently open it once. A failed open throws and leaves
-	// no entry behind.
-	auto opened = make_shared_ptr<RelateDatabaseEntry>(RelateDatabase::OpenReadOnly(path));
-	cache.PutWithTypePrefix<RelateDatabaseEntry>(path, std::move(opened));
-	return cache.GetWithTypePrefix<RelateDatabaseEntry>(path);
+	if (existing) {
+		// The other mode holds the file's lock. Drop it and close it before the
+		// new open asks for the lock, or the open fails on our own handle.
+		cache.DeleteWithTypePrefix<RelateDatabaseEntry>(path);
+		existing.reset();
+	}
+	auto opened = read_write ? RelateDatabase::Open(path) : RelateDatabase::OpenReadOnly(path);
+	auto entry = make_shared_ptr<RelateDatabaseEntry>(std::move(opened), read_write);
+	cache.PutWithTypePrefix<RelateDatabaseEntry>(path, entry);
+	return entry;
 }
 
 } // namespace duckdb

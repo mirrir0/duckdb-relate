@@ -113,6 +113,11 @@ public:
 		return db;
 	}
 
+	//! Fold the write-ahead log into the store. A bundle has no background
+	//! checkpoint thread, so a writable statement is only durable once this has
+	//! run; the read path never needs it.
+	void Checkpoint();
+
 private:
 	static unique_ptr<RelateDatabase> OpenInternal(const string &uri, bool read_only);
 
@@ -177,6 +182,11 @@ public:
 	}
 	double ElapsedMs() const {
 		return relate_result_elapsed_ms(res);
+	}
+	//! The statement's mutation counters, as a JSON object string.
+	string Stats() const {
+		auto stats = relate_result_stats(res);
+		return stats ? string(stats) : string();
 	}
 	relate_value ValueAt(int64_t row, int64_t col) const {
 		return relate_value_at(res, row, col);

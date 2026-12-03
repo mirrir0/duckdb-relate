@@ -24,9 +24,11 @@ Relate's `BundleVfs`, holding its snapshot objects, with an optional sidecar.
 It copies, it `ls -l`s, it goes in a git repo. Anything else is the
 native-directory form, which this extension does not open yet.
 
-The store is opened **read-only**, in-process, through Relate's C ABI. No
-server, no token, no network. `cypher('typo.rl', …)` is an error, not an empty
-graph: a read-only open never creates a missing store.
+The store is opened in-process, through Relate's C ABI. No server, no token, no
+network. Reads are the default and are **read-only**: `cypher('typo.rl', …)` is
+an error, not an empty graph, because a read-only open never creates a missing
+store. Writing is something you say out loud — see
+[Read-only and read-write](#read-only-and-read-write).
 
 ## Install
 
@@ -61,12 +63,51 @@ library and no `INSTALL` step.
 
 | function | what it does |
 |---|---|
-| `cypher(path, statement)` | open a Relate store and run one statement against it |
-| `relate_query(path, statement)` | the same function, for people who prefer the name |
+| `cypher(path, statement)` | open a Relate store read-only and run one statement |
+| `cypher(path, statement, mode)` | the same, with `mode` = `'read_only'` or `'read_write'` |
+| `relate_query(...)` | the same functions, for people who prefer the name |
 | `relate_version()` | the extension version and the Relate ABI it was built against |
 
 `path` is a filesystem path (a `file://` URI also works) or `:memory:` for an
-empty in-memory graph. Both arguments are constants; they are read at bind.
+in-memory graph. Every argument is a constant; they are read at bind.
+
+## Read-only and read-write
+
+```sql
+-- the default: a read-only lock on the store
+SELECT * FROM cypher('graph.rl', 'MATCH (p:Person) RETURN p.name');
+
+-- writing is explicit, and the statement may create the store
+SELECT * FROM cypher('new.rl', 'CREATE (n:Person {name: "Ada"})', 'read_write');
+```
+
+A statement with no `RETURN` has no columns to report, so it answers with what it
+did — Relate's mutation counters, as JSON:
+
+```sql
+D SELECT * FROM cypher('new.rl', 'CREATE (n:Person {name: "Ada"})', 'read_write');
+┌─────────────────────────────────────────────────────────────┐
+│                            stats                            │
+├─────────────────────────────────────────────────────────────┤
+│ {"nodes_created":1,"nodes_deleted":0,…,"labels_added":1,…}  │
+└─────────────────────────────────────────────────────────────┘
+```
+
+Three things follow from the lock, and they are not adjustable:
+
+- **One handle per store, per mode.** Relate takes a shared lock for a read-only
+  open and an exclusive one for a writable open, so the two cannot coexist.
+  Asking for the other mode drops the cached handle and reopens; alternating
+  reads and writes therefore reopens the bundle each time it flips.
+- **A writable statement checkpoints.** A `.rl` bundle has no background
+  checkpoint thread, so the write is folded into the store before the call
+  returns. If the checkpoint fails, the statement fails — a write you cannot
+  find later is not a successful write.
+- **A write to a missing path creates the store.** That is what `CREATE` means
+  everywhere else. Reads never create anything.
+- **`:memory:` follows the same rule**, so it survives across statements that use
+  one mode and is replaced when the mode flips. An in-memory store cannot outlive
+  its handle, and the handle is the mode.
 
 ## Types
 
@@ -95,8 +136,6 @@ value is cast once, so `1` in one row and `1.5` in another is a `DOUBLE` column.
   worked.
 - **Parameters.** `cypher(path, statement)` runs the statement at bind, where
   DuckDB has not evaluated `?` yet, so there is nothing to bind them to.
-- **Writes.** The store is opened read-only; `CREATE`, `SET`, `DELETE` are
-  refused.
 - **`ATTACH`.** `ATTACH 'graph.rl' AS g (TYPE relate)` — a catalog where element
   types are tables — is the next stage, not this one.
 - **Pushdown.** Filters and projections are applied by DuckDB after the scan.
@@ -116,7 +155,8 @@ forbids sharing one across threads.
 
 Opening a store is not free (the bundle's objects are read and a catalog is
 built), so open stores live in DuckDB's `ObjectCache`, keyed by path and scoped
-to the database instance.
+to the database instance. The entry records the mode it was opened in, because
+the mode is the file's lock.
 
 ## Layout
 
