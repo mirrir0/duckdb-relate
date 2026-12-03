@@ -16,7 +16,7 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 .DEFAULT_GOAL := help
-.PHONY: help doctor smoke check relate-lib fixture
+.PHONY: help doctor smoke check remote-test relate-lib fixture
 
 # ── Relate's static library is a prerequisite, not a step to remember ──
 relate-lib: $(RELATE_LIB)
@@ -35,9 +35,10 @@ test_fixture: relate-lib
 release: relate-lib
 
 help:
-	@printf '\n  duckdb-relate — Cypher over a Relate .rl database file\n\n'
+	@printf '\n  duckdb-relate — Cypher over a Relate store, on disk or over HTTP\n\n'
 	@printf '  make check        relate lib + release build + in-process tests (the one command that means "green")\n'
 	@printf '  make test         the fast half: sqllogictest against the built artifact\n'
+	@printf '  make remote-test  the round trip against a real host: starts ../durelate and drives it\n'
 	@printf '  make smoke        load the artifact and call relate_version()\n\n'
 	@printf '  make release      build DuckDB + the loadable extension (first build is slow)\n'
 	@printf '  make relate-lib   build Relate'"'"'s C ABI static library out of the submodule\n'
@@ -67,6 +68,12 @@ smoke:
 	  && echo "$$out" | grep -qx '3' \
 	  || { echo "smoke FAILED (cypher):"; echo "$$out" | head -5; exit 1; }
 	@echo "smoke ok: the extension loads, answers relate_version(), and runs Cypher"
+
+# Not part of `check`: it needs a durelate checkout and opens a socket, so it is
+# a thing you ask for rather than a thing you get by accident.
+remote-test:
+	@test -f $(EXT) || { echo "no extension at $(EXT) — run: make release"; exit 1; }
+	@$(PROJ_DIR)test/remote/run.sh
 
 check: relate-lib release test smoke
 	@printf '\nALL GREEN — relate static lib, release build, in-process tests, smoke\n\n'

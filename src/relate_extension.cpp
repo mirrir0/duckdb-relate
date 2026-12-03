@@ -17,11 +17,12 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include "relate_ffi.hpp"
+#include "relate_remote.hpp"
 #include "relate_scan.hpp"
 
 namespace duckdb {
 
-static constexpr const char *RELATE_EXTENSION_VERSION = "0.1.0";
+static constexpr const char *RELATE_EXTENSION_VERSION = "0.2.0";
 
 //===--------------------------------------------------------------------===//
 // cypher(path, statement)
@@ -61,7 +62,11 @@ static void RelateVersionFunction(DataChunk &args, ExpressionState &state, Vecto
 //===--------------------------------------------------------------------===//
 
 void RelateExtension::Load(ExtensionLoader &loader) {
-	loader.SetDescription("Cypher over a Relate .rl database file");
+	loader.SetDescription("Cypher over a Relate store, on disk or over HTTP");
+
+	// The credential a remote statement travels with, and the two settings that
+	// stand in for one when a session means exactly one graph.
+	RelateRegisterAuth(loader);
 
 	// The name people type, and the name that reads well in EXPLAIN.
 	RegisterCypher(loader, "cypher");

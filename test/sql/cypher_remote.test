@@ -1,0 +1,76 @@
+# name: test/sql/cypher_remote.test
+# description: cypher() against a graph over HTTP — a URL is the store, the
+#              credential is a secret or a setting, and every refusal names its
+#              reason. Nothing here needs a network: the round trip itself is
+#              proved by test/remote/ against a running host.
+# group: [sql]
+
+require relate
+
+# ---- a URL is recognised as remote, and a graph without a credential is refused
+#      before anything is sent ----
+statement error
+SELECT * FROM cypher('http://127.0.0.1:9/graphs/g_00000000000000000000000000', 'RETURN 1');
+----
+
+# ---- the setting stands in for a secret ----
+statement ok
+SET relate_token='not-a-token';
+
+# ---- a host with nothing in it is a URL error, not a connection error ----
+statement error
+SELECT * FROM cypher('http://', 'RETURN 1');
+----
+
+# ---- nothing listening is a connection error, and names the host ----
+statement error
+SELECT * FROM cypher('http://127.0.0.1:9/graphs/g_x', 'RETURN 1');
+----
+
+# ---- the mode is parsed before a byte is sent ----
+statement error
+SELECT * FROM cypher('http://127.0.0.1:9/graphs/g_x', 'RETURN 1', 'sometimes');
+----
+
+# ---- the timeout is a setting, and it has a default ----
+query I
+SELECT current_setting('relate_timeout')::BIGINT;
+----
+30
+
+# ---- a secret scopes a credential to one graph ----
+statement ok
+CREATE SECRET graph (TYPE relate, TOKEN 'secret-token-value', SCOPE 'http://127.0.0.1:9/graphs/g_x');
+
+query I
+SELECT count(*) FROM duckdb_secrets() WHERE type = 'relate' AND name = 'graph';
+----
+1
+
+# ---- and the token does not print ----
+query I
+SELECT CASE WHEN secret_string LIKE '%secret-token-value%' THEN 0 ELSE 1 END
+FROM duckdb_secrets() WHERE name = 'graph';
+----
+1
+
+# ---- a secret without a token is refused when it is created, not when it is used ----
+statement error
+CREATE SECRET broken (TYPE relate, SCOPE 'http://127.0.0.1:9/graphs/g_y');
+----
+
+# ---- the second name takes a URL too, and finds the same credential ----
+statement error
+SELECT * FROM relate_query('http://127.0.0.1:9/graphs/g_x', 'RETURN 1');
+----
+
+# ---- a store on this machine is still a store: the scheme is the whole test ----
+query I
+SELECT * FROM cypher(':memory:', 'RETURN 1 AS n');
+----
+1
+
+# ---- and the local path still refuses a write by default ----
+statement error
+SELECT * FROM cypher(':memory:', 'CREATE (n:Person) RETURN n');
+----

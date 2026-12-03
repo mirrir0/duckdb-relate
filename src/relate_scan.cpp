@@ -16,6 +16,8 @@
 
 #include "relate_cache.hpp"
 #include "relate_ffi.hpp"
+#include "relate_remote.hpp"
+#include "relate_result.hpp"
 #include "relate_types.hpp"
 
 namespace duckdb {
@@ -23,18 +25,6 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 // Bind data
 //===--------------------------------------------------------------------===//
-
-//! Everything one bound call produced. Immutable after bind, so every scan
-//! thread and every Copy() shares it.
-struct RelateResultData {
-	string path;
-	string statement;
-	string query_type;
-	vector<string> names;
-	vector<LogicalType> types;
-	vector<vector<Value>> rows;
-	double elapsed_ms = 0;
-};
 
 struct RelateScanBindData : public TableFunctionData {
 	explicit RelateScanBindData(shared_ptr<RelateResultData> result_p) : result(std::move(result_p)) {
@@ -86,18 +76,9 @@ static bool ParseReadWrite(const string &mode) {
 	throw BinderException("cypher: the mode must be 'read_only' or 'read_write', not '%s'", mode);
 }
 
-unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInput &input,
-                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
-	if (input.inputs.size() != 2 && input.inputs.size() != 3) {
-		throw BinderException("cypher expects cypher(path, statement) or cypher(path, statement, mode)");
-	}
-	auto path = GetConstantArgument(input, 0, "path");
-	auto statement = GetConstantArgument(input, 1, "statement");
-	if (statement.empty()) {
-		throw BinderException("cypher: the statement must not be empty");
-	}
-	const bool read_write = input.inputs.size() == 3 ? ParseReadWrite(GetConstantArgument(input, 2, "mode")) : false;
-
+//! Run the statement against a store this process opens, through Relate's C ABI.
+static shared_ptr<RelateResultData> RelateLocalQuery(ClientContext &context, const string &path,
+                                                     const string &statement, bool read_write) {
 	auto result = make_shared_ptr<RelateResultData>();
 	result->path = path;
 	result->statement = statement;
@@ -156,9 +137,7 @@ unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInp
 		vector<Value> counters;
 		counters.emplace_back(Value(query_result.Stats()));
 		result->rows.emplace_back(std::move(counters));
-		return_types.push_back(result->types[0]);
-		names.emplace_back(Identifier(result->names[0]));
-		return make_uniq<RelateScanBindData>(std::move(result));
+		return result;
 	}
 
 	result->names.reserve(static_cast<size_t>(column_count));
@@ -188,52 +167,32 @@ unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInp
 	}
 
 	// A result column's rows can disagree about a type (a NULL here, a FLOAT
-	// where an INT was), so unify first and cast once.
-	result->types.resize(static_cast<size_t>(column_count));
-	for (int64_t col = 0; col < column_count; col++) {
-		const auto index = static_cast<size_t>(col);
-		LogicalType column_type = LogicalType::SQLNULL;
-		bool reconcilable = true;
-		for (auto &row : result->rows) {
-			LogicalType next;
-			if (!RelateTryUnify(column_type, row[index].type(), next)) {
-				reconcilable = false;
-				break;
-			}
-			column_type = next;
-		}
-		if (!reconcilable) {
-			// Only a MAP is expected here: a Cypher map is heterogeneous by
-			// design, so a column of them keeps its shape and its values become
-			// text — the column's type says so. Anything else that cannot be
-			// reconciled is a refusal: guessing a type would be worse.
-			bool all_maps = true;
-			for (auto &row : result->rows) {
-				if (row[index].type().id() != LogicalTypeId::MAP) {
-					all_maps = false;
-					break;
-				}
-			}
-			if (!all_maps) {
-				throw InvalidInputException("relate: column \"%s\" cannot be given one DuckDB type", result->names[col]);
-			}
-			column_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
-		}
-		if (column_type.id() == LogicalTypeId::SQLNULL) {
-			// Every row was NULL: the statement's own type said nothing, so
-			// name it as text rather than inventing one.
-			column_type = LogicalType::VARCHAR;
-		}
-		result->types[index] = column_type;
-		for (auto &row : result->rows) {
-			auto &cell = row[index];
-			if (cell.type() != column_type) {
-				cell = cell.DefaultCastAs(column_type);
-			}
-		}
-	}
+	// where an INT was), so the column is unified and each value cast once —
+	// the same rule the remote transport uses, because the same query has to
+	// answer with the same schema wherever it ran.
+	RelateSettleTypes(*result);
 
-	for (idx_t col = 0; col < result->types.size(); col++) {
+	return result;
+}
+
+unique_ptr<FunctionData> RelateBind(ClientContext &context, TableFunctionBindInput &input,
+                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.size() != 2 && input.inputs.size() != 3) {
+		throw BinderException("cypher expects cypher(path, statement) or cypher(path, statement, mode)");
+	}
+	auto path = GetConstantArgument(input, 0, "path");
+	auto statement = GetConstantArgument(input, 1, "statement");
+	if (statement.empty()) {
+		throw BinderException("cypher: the statement must not be empty");
+	}
+	const bool read_write = input.inputs.size() == 3 ? ParseReadWrite(GetConstantArgument(input, 2, "mode")) : false;
+
+	// A path is a store here or a graph over the wire. Both transports fill the
+	// same result, so everything below this line is the same code.
+	auto result = RelateIsRemote(path) ? RelateRemoteQuery(context, path, statement, read_write)
+	                                   : RelateLocalQuery(context, path, statement, read_write);
+
+	for (idx_t col = 0; col < result->names.size(); col++) {
 		return_types.push_back(result->types[col]);
 		names.emplace_back(Identifier(result->names[col]));
 	}

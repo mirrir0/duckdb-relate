@@ -12,6 +12,8 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 
+#include "relate_result.hpp"
+
 namespace duckdb {
 
 //===--------------------------------------------------------------------===//
@@ -310,6 +312,56 @@ Value RelateValue(relate_value value) {
 		RefuseEntity(kind);
 	default:
 		throw InvalidInputException("relate: unknown value kind %d — this extension predates it", kind);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Column types
+//===--------------------------------------------------------------------===//
+
+void RelateSettleTypes(RelateResultData &result) {
+	const auto column_count = result.names.size();
+	result.types.resize(column_count);
+	for (idx_t col = 0; col < column_count; col++) {
+		LogicalType column_type = LogicalType::SQLNULL;
+		bool reconcilable = true;
+		for (auto &row : result.rows) {
+			LogicalType next;
+			if (!RelateTryUnify(column_type, row[col].type(), next)) {
+				reconcilable = false;
+				break;
+			}
+			column_type = next;
+		}
+		if (!reconcilable) {
+			// Only a MAP is expected here: a Cypher map is heterogeneous by
+			// design, so a column of them keeps its shape and its values become
+			// text — the column's type says so. Anything else that cannot be
+			// reconciled is a refusal: guessing a type would be worse.
+			bool all_maps = true;
+			for (auto &row : result.rows) {
+				if (row[col].type().id() != LogicalTypeId::MAP) {
+					all_maps = false;
+					break;
+				}
+			}
+			if (!all_maps) {
+				throw InvalidInputException("relate: column \"%s\" cannot be given one DuckDB type", result.names[col]);
+			}
+			column_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
+		}
+		if (column_type.id() == LogicalTypeId::SQLNULL) {
+			// Every row was NULL: the statement's own type said nothing, so
+			// name it as text rather than inventing one.
+			column_type = LogicalType::VARCHAR;
+		}
+		result.types[col] = column_type;
+		for (auto &row : result.rows) {
+			auto &cell = row[col];
+			if (cell.type() != column_type) {
+				cell = cell.DefaultCastAs(column_type);
+			}
+		}
 	}
 }
 
