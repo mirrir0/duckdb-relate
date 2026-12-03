@@ -1,0 +1,115 @@
+# name: test/sql/cypher.test
+# description: cypher() against an in-memory Relate store — the whole path from
+#              statement text to DuckDB types, without touching a file.
+# group: [sql]
+
+require relate
+
+# ---- the extension answers ----
+query I
+SELECT CASE WHEN relate_version() LIKE 'duckdb-relate %' THEN 1 ELSE 0 END;
+----
+1
+
+# ---- a statement runs, and its column arrives with its name ----
+query I
+SELECT * FROM cypher(':memory:', 'RETURN 1 + 2 AS sum');
+----
+3
+
+query I
+SELECT sum FROM cypher(':memory:', 'RETURN 1 + 2 AS sum');
+----
+3
+
+# ---- the same function under its second name ----
+query I
+SELECT * FROM relate_query(':memory:', 'RETURN 40 + 2 AS answer');
+----
+42
+
+# ---- scalars ----
+query ITR
+SELECT * FROM cypher(':memory:', 'RETURN 7 AS i, "hello" AS s, 1.5 AS f');
+----
+7	hello	1.5
+
+# ---- a Cypher list is a DuckDB list ----
+query I
+SELECT len(xs) FROM cypher(':memory:', 'RETURN [1, 2, 3] AS xs');
+----
+3
+
+query I
+SELECT xs[2] FROM cypher(':memory:', 'RETURN [1, 2, 3] AS xs');
+----
+2
+
+# ---- a Cypher map is a DuckDB map ----
+query I
+SELECT m['a'] FROM cypher(':memory:', 'RETURN {a: 1, b: 2} AS m');
+----
+1
+
+# ---- a heterogeneous Cypher map keeps its shape; its values become text ----
+query T
+SELECT m['a'] FROM cypher(':memory:', 'RETURN {a: 1, b: "two"} AS m');
+----
+1
+
+# ---- null survives as null ----
+query I
+SELECT CASE WHEN x IS NULL THEN 1 ELSE 0 END FROM cypher(':memory:', 'RETURN null AS x');
+----
+1
+
+# ---- a column that is null in every row still has a type ----
+query I
+SELECT count(*) FROM cypher(':memory:', 'UNWIND [null, null] AS x RETURN x');
+----
+2
+
+# ---- zero rows, correct schema ----
+query I
+SELECT count(*) FROM cypher(':memory:', 'UNWIND [] AS x RETURN x');
+----
+0
+
+# ---- temporals ----
+query I
+SELECT year(d) FROM cypher(':memory:', 'RETURN date("2024-03-01") AS d');
+----
+2024
+
+query T
+SELECT du FROM cypher(':memory:', 'RETURN duration("P1Y2M") AS du');
+----
+1 year 2 months
+
+# ---- the statement is the engine's, so its errors are too ----
+statement error
+SELECT * FROM cypher(':memory:', 'THIS IS NOT CYPHER');
+----
+
+# ---- a mistyped path is an error, never an empty graph ----
+statement error
+SELECT * FROM cypher('does-not-exist.rl', 'RETURN 1');
+----
+
+# ---- writes are refused: the store is opened read-only ----
+statement error
+SELECT * FROM cypher(':memory:', 'CREATE (n:Person) RETURN n');
+----
+
+# ---- arguments ----
+statement error
+SELECT * FROM cypher(':memory:');
+----
+
+statement error
+SELECT * FROM cypher(NULL, 'RETURN 1');
+----
+
+statement error
+SELECT * FROM cypher(':memory:', '');
+----

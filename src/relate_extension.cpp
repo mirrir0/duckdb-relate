@@ -1,0 +1,85 @@
+//===----------------------------------------------------------------------===//
+//                         duckdb-relate
+//
+// relate_extension.cpp
+//
+//===----------------------------------------------------------------------===//
+
+#define DUCKDB_EXTENSION_MAIN
+
+#include "relate_extension.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/string_type.hpp"
+#include "duckdb/function/function_set.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+
+#include "relate_ffi.hpp"
+#include "relate_scan.hpp"
+
+namespace duckdb {
+
+static constexpr const char *RELATE_EXTENSION_VERSION = "0.1.0";
+
+//===--------------------------------------------------------------------===//
+// cypher(path, statement)
+//===--------------------------------------------------------------------===//
+
+static void RegisterCypher(ExtensionLoader &loader, const char *name) {
+	TableFunction function({LogicalType::VARCHAR, LogicalType::VARCHAR}, RelateScan, RelateBind, RelateInitGlobal);
+	function.to_string = RelateScanToString;
+	TableFunctionSet set(name);
+	set.AddFunction(std::move(function));
+	loader.RegisterFunction(std::move(set));
+}
+
+//===--------------------------------------------------------------------===//
+// relate_version()
+//===--------------------------------------------------------------------===//
+
+static void RelateVersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto text = string("duckdb-relate ") + RELATE_EXTENSION_VERSION + " (relate abi " +
+	            std::to_string(relate_abi_version()) + ")";
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, text);
+}
+
+//===--------------------------------------------------------------------===//
+// Extension
+//===--------------------------------------------------------------------===//
+
+void RelateExtension::Load(ExtensionLoader &loader) {
+	loader.SetDescription("Cypher over a Relate .rl database file");
+
+	// The name people type, and the name that reads well in EXPLAIN.
+	RegisterCypher(loader, "cypher");
+	RegisterCypher(loader, "relate_query");
+
+	ScalarFunction version("relate_version", vector<LogicalType> {}, LogicalType::VARCHAR, RelateVersionFunction);
+	loader.RegisterFunction(std::move(version));
+}
+
+std::string RelateExtension::Name() {
+	return "relate";
+}
+
+std::string RelateExtension::Version() const {
+#ifdef EXT_VERSION_RELATE
+	return EXT_VERSION_RELATE;
+#else
+	return RELATE_EXTENSION_VERSION;
+#endif
+}
+
+} // namespace duckdb
+
+extern "C" {
+
+DUCKDB_CPP_EXTENSION_ENTRY(relate, loader) {
+	duckdb::RelateExtension extension;
+	extension.Load(loader);
+}
+
+} // extern "C"

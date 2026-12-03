@@ -1,0 +1,14 @@
+build/
+build-linux/
+build-linux-amd64/
+.cache/
+.build-logs/
+.idea
+cmake-build-*
+duckdb_unittest_tempdir/
+.DS_Store
+testext
+test/python/__pycache__/
+*.pyc
+docs/html/
+node_modules/
