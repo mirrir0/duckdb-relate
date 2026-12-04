@@ -65,13 +65,43 @@ jobs:
           cmake --version | head -1
           ninja --version
 
+      # Two caches, because there are two builds and they fail differently.
+      #
+      # The Rust one is the 290 MB static library: without a cache every run is a
+      # full `cargo build --release` of the whole Relate workspace (~25 minutes).
+      # The key includes the submodule commit, so a bump rebuilds and a re-run does
+      # not — a stale archive linked into a new extension is a bug that looks like
+      # a flaky test.
+      - name: Cache Relate's build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: relate -> target
+          key: ${{ matrix.arch }}
+          cache-on-failure: true
+
+      # The DuckDB side: `make release` compiles the vendored engine, and ccache
+      # turns the second run into a link. Keyed on the arch and the engine version
+      # so a version bump cannot reuse objects from another one.
+      - name: Cache the engine build
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: relate-${{ matrix.arch }}-v2.0.1
+          max-size: 2G
+          save: true
+
       - name: Relate's C ABI
         # The 290 MB static library CMakeLists links. Building it is the slow half
         # of this job; nothing downstream can skip it.
         run: ./scripts/build-relate.sh
 
       - name: Build the extension
-        run: GEN=ninja make release
+        # The launcher has to reach CMake as a variable, not an environment value:
+        # `CMAKE_CXX_COMPILER_LAUNCHER` is a cache entry, and the Makefile forwards
+        # EXT_FLAGS into the configure step.
+        run: >-
+          GEN=ninja
+          EXT_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          make release
 
       - name: Test
         # In-process only. test/remote/ needs a running host and is not part of
