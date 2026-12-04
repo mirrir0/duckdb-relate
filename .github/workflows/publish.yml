@@ -39,12 +39,18 @@ jobs:
   build:
     name: Build ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # `macos-14` resolves to a larger-runner configuration this org does not
+          # have ("macos-14-arm64-us-xl is not supported"), so the leg is best-effort:
+          # the artifact is published from a developer machine when CI cannot build it,
+          # and linux_amd64 — the production target — must not be held hostage to it.
           - arch: osx_arm64
-            os: macos-14
+            os: macos-latest
+            optional: true
           - arch: linux_amd64
             os: ubuntu-24.04
     steps:
@@ -181,6 +187,12 @@ jobs:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          # The endpoint is built from the account id, so an unset secret turns into
+          # "Invalid endpoint: https://.r2.cloudflarestorage.com" — a message that names
+          # the symptom and not the cause. Say what is missing instead.
+          [[ -n "${AWS_ACCESS_KEY_ID}" ]]     || { echo "ERROR: R2_ACCESS_KEY_ID is unset (repo secret)" >&2; exit 1; }
+          [[ -n "${AWS_SECRET_ACCESS_KEY}" ]] || { echo "ERROR: R2_SECRET_ACCESS_KEY is unset (repo secret)" >&2; exit 1; }
+          [[ -n "${R2_ACCOUNT_ID}" ]]         || { echo "ERROR: R2_ACCOUNT_ID is unset (repo secret)" >&2; exit 1; }
           endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           uploaded=0
           while IFS= read -r -d '' file; do
