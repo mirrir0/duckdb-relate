@@ -327,6 +327,11 @@ static RemoteResponse RelatePost(ClientContext &context, const string &url, cons
 	auto &http_util = HTTPUtil::Get(db);
 	auto params = http_util.InitializeParameters(context, url);
 	params->timeout = static_cast<uint64_t>(RelateTimeout(context));
+	// The host's client must not follow redirects either, and `fetch` does by
+	// default. This build cannot set that here — the request leaves through
+	// DuckDB-wasm's HTTPUtil, whose `fetch` the host owns — so the host sets
+	// `redirect: "manual"`. A policy pinned to a URL is only a policy if the URL
+	// that answered is the URL that was asked for.
 
 	HTTPHeaders headers(db);
 	headers.Insert("accept", "application/json");
@@ -343,7 +348,13 @@ static RemoteResponse RelatePost(ClientContext &context, const string &url, cons
 	const auto connect = timeout < 10 ? timeout : 10;
 
 	http::Client client(base);
-	client.set_follow_location(true);
+	// Redirects are OFF, and that is a security decision rather than a default.
+	// The credential is scoped to one URL and an engine may pin a policy to that
+	// URL; a client that follows a 302 can be walked from the host it was allowed
+	// to reach onto one it was not, and the policy would have been checked against
+	// the URL that was asked for, not the one that answered. A graph is addressed
+	// directly, so there is nothing a redirect could usefully add.
+	client.set_follow_location(false);
 	// A statement is not idempotent: a retried write is a second write. Nothing
 	// below retries, and keep-alive is off so a stale socket cannot replay one.
 	client.set_keep_alive(false);

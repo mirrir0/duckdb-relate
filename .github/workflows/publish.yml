@@ -1,0 +1,209 @@
+name: Publish relate to ext.getwaddling.com
+
+# Builds the extension for each native target, SIGNS it with the repository key,
+# and publishes a signed DuckDB extension repository to Cloudflare R2:
+#
+#   v2.0.1/<platform>/relate.duckdb_extension.gz   gzip; RSA signature in the last 256 bytes
+#   .well-known/duckdb-extension-repo.json         the repository's trust document
+#
+# Clients then install it WITHOUT allow_unsigned_extensions:
+#
+#   CREATE EXTENSION REPOSITORY ext.getwaddling.com;
+#   INSTALL relate;
+#
+# The layout, the chunked hash and the signature are the same ones birdshot's
+# workflow produces, so one bucket and one trust document serve both extensions.
+# Signing happens in the publish job only: the private key never enters a build
+# leg, and re-signing an existing artifact needs no rebuild — only the last 256
+# bytes change. The `extension-signing` environment is what gates the key.
+#
+# The wasm build is not published: durelate links this extension into its DuckDB
+# module from source (patches/duckdb/0017, 0018 there), so there is no side
+# module to ship and nothing for a Worker to load at runtime.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  DUCKDB_VERSION: v2.0.1
+  EXT_NAME: relate
+  R2_BUCKET: waddling-ext
+  REPO_URL: https://ext.getwaddling.com
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: osx_arm64
+            os: macos-14
+          - arch: linux_amd64
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Toolchain
+        run: |
+          # The relate submodule's rust-toolchain.toml pins 1.99.1; rustup fetches it.
+          rustup show active-toolchain
+          cmake --version | head -1
+          ninja --version
+
+      - name: Relate's C ABI
+        # The 290 MB static library CMakeLists links. Building it is the slow half
+        # of this job; nothing downstream can skip it.
+        run: ./scripts/build-relate.sh
+
+      - name: Build the extension
+        run: GEN=ninja make release
+
+      - name: Test
+        # In-process only. test/remote/ needs a running host and is not part of
+        # `make test` — a transport change is not proved until that is green.
+        run: GEN=ninja make test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.EXT_NAME }}-${{ env.DUCKDB_VERSION }}-extension-${{ matrix.arch }}
+          path: build/release/extension/relate/relate.duckdb_extension
+          if-no-files-found: error
+
+  publish:
+    name: Sign & publish to R2
+    needs: build
+    # always() so one failed leg does not skip publishing the legs that built.
+    if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    environment: extension-signing # holds the signing key; must require reviewers
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: ${{ env.EXT_NAME }}-${{ env.DUCKDB_VERSION }}-extension-*
+
+      - name: Sign and lay out the repository
+        env:
+          SIGNING_KEY: ${{ secrets.DUCKDB_EXTENSION_SIGNING_PK }}
+          PUBKEY: ${{ secrets.DUCKDB_EXTENSION_SIGNING_PUBKEY }}
+          PUBKEY_SPARE: ${{ secrets.DUCKDB_EXTENSION_SIGNING_PUBKEY_SPARE }}
+        run: |
+          set -euo pipefail
+          [[ -n "${SIGNING_KEY}" ]] || { echo "ERROR: DUCKDB_EXTENSION_SIGNING_PK is unset" >&2; exit 1; }
+          [[ -n "${PUBKEY}" ]]      || { echo "ERROR: DUCKDB_EXTENSION_SIGNING_PUBKEY is unset" >&2; exit 1; }
+
+          VERSION="${DUCKDB_VERSION}"
+          EXTVER="${GITHUB_SHA:0:10}"
+
+          # DuckDB's chunked hash: 1 MiB chunks, SHA-256 each, the digests hashed
+          # again. Byte-identical to duckdb/scripts/compute-extension-hash.sh, which
+          # is why this job does not check out the duckdb submodule.
+          cat > /tmp/ext_hash.py <<'PY'
+          import hashlib, sys
+          data = open(sys.argv[1], 'rb').read()
+          h = hashlib.sha256()
+          for i in range(0, len(data), 1024 * 1024):
+              h.update(hashlib.sha256(data[i:i + 1024 * 1024]).digest())
+          open(sys.argv[2], 'wb').write(h.digest())
+          PY
+
+          umask 077
+          printf '%s\n' "${SIGNING_KEY}" > /tmp/signing_key.pem
+          printf '%s\n' "${PUBKEY}" > /tmp/pubkey.pem
+          trap 'rm -f /tmp/signing_key.pem' EXIT
+
+          mkdir -p repo
+          shopt -s nullglob
+          published=0
+          for dir in artifacts/${EXT_NAME}-${VERSION}-extension-*/; do
+            arch="${dir#*-extension-}"; arch="${arch%/}"
+            src="${dir}${EXT_NAME}.duckdb_extension"
+            [[ -f "$src" ]] || { echo "skip ${arch}: no artifact"; continue; }
+
+            size=$(wc -c < "$src")
+            head -c $((size - 256)) "$src" > /tmp/unsigned.bin
+            python3 /tmp/ext_hash.py /tmp/unsigned.bin /tmp/hash.bin
+            openssl pkeyutl -sign -in /tmp/hash.bin -inkey /tmp/signing_key.pem \
+              -pkeyopt digest:sha256 -out /tmp/sig.bin
+
+            mkdir -p "repo/${VERSION}/${arch}" "repo/${EXT_NAME}/${EXTVER}/${VERSION}/${arch}"
+            cat /tmp/unsigned.bin /tmp/sig.bin | gzip -9 > "repo/${VERSION}/${arch}/${EXT_NAME}.duckdb_extension.gz"
+            cp "repo/${VERSION}/${arch}/${EXT_NAME}.duckdb_extension.gz" \
+               "repo/${EXT_NAME}/${EXTVER}/${VERSION}/${arch}/"
+
+            # Prove the signature before it leaves CI.
+            openssl pkeyutl -verify -pubin -inkey /tmp/pubkey.pem -in /tmp/hash.bin \
+              -sigfile /tmp/sig.bin -pkeyopt digest:sha256 >/dev/null
+
+            echo "signed ${arch}: ${size} bytes -> $(wc -c < "repo/${VERSION}/${arch}/${EXT_NAME}.duckdb_extension.gz") bytes gz"
+            published=$((published + 1))
+          done
+
+          if [[ "${published}" -eq 0 ]]; then
+            echo "ERROR: no artifacts found to publish" >&2
+            exit 1
+          fi
+
+          # The repository's trust document. birdshot's workflow writes the same
+          # file from the same keys; both must agree or a client that trusts one
+          # extension would refuse the other.
+          python3 - "$REPO_URL" /tmp/pubkey.pem "${PUBKEY_SPARE:-}" <<'PY'
+          import json, os, sys
+          repo_url, primary_path, spare = sys.argv[1], sys.argv[2], sys.argv[3]
+          keys = [open(primary_path).read().strip()]
+          if spare.strip():
+              keys.append(spare.strip())
+          meta = {"version": 1, "repository_url": repo_url, "signature_keys": keys}
+          os.makedirs('repo/.well-known', exist_ok=True)
+          with open('repo/.well-known/duckdb-extension-repo.json', 'w') as f:
+              json.dump(meta, f, indent=2)
+              f.write('\n')
+          PY
+
+          echo "PUBLISHED_COUNT=${published}" >> "$GITHUB_ENV"
+
+      - name: Publish to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          uploaded=0
+          while IFS= read -r -d '' file; do
+            key="${file#repo/}"
+            case "$key" in
+              *.json) ctype="application/json" ;;
+              *.gz)   ctype="application/gzip" ;;
+              *)      ctype="application/octet-stream" ;;
+            esac
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$endpoint" --content-type "$ctype" --only-show-errors
+            echo "Published: ${REPO_URL}/${key}"
+            uploaded=$((uploaded + 1))
+          done < <(find repo -type f -print0)
+          echo "UPLOADED_COUNT=${uploaded}" >> "$GITHUB_ENV"
+
+      - name: Summary
+        run: |
+          {
+            echo "## relate signed and published (${PUBLISHED_COUNT} targets)"
+            echo ""
+            echo '```sql'
+            echo "CREATE EXTENSION REPOSITORY ${REPO_URL};"
+            echo "INSTALL relate;"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
